@@ -38,7 +38,22 @@ def build_navigation_reply_markup() -> dict[str, Any]:
 
 
 class TelegramApiError(Exception):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        method: str | None = None,
+        status_code: int | None = None,
+        error_code: int | None = None,
+        retry_after_sec: int | None = None,
+        retriable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.method = method
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after_sec = retry_after_sec
+        self.retriable = retriable
 
 
 @dataclass(frozen=True)
@@ -58,10 +73,60 @@ class TelegramClient:
         self.timeout_sec = timeout_sec
         self.api_base_url = api_base_url.rstrip("/")
         self.session = requests.Session()
+        self.send_max_retries = 2
+        self.send_retry_backoff_sec = 0.5
 
     @property
     def _base(self) -> str:
         return f"{self.api_base_url}/bot{self.token}"
+
+    def _request_json(
+        self,
+        *,
+        method: str,
+        payload: dict[str, Any],
+        timeout: int | float,
+    ) -> dict[str, Any]:
+        try:
+            response = self.session.post(f"{self._base}/{method}", json=payload, timeout=timeout)
+        except requests.RequestException as exc:
+            # Request exceptions may include the bot token from the URL.
+            raise TelegramApiError(
+                f"Telegram {method} request failed ({type(exc).__name__})",
+                method=method,
+                retriable=isinstance(exc, requests.ConnectTimeout),
+            ) from None
+
+        status = response.status_code
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise TelegramApiError(
+                f"Telegram {method} returned invalid JSON (HTTP {status})",
+                method=method,
+                status_code=status,
+                retriable=status == 429 or status >= 500,
+            )
+        if response.ok and data.get("ok"):
+            return data
+
+        error_code = data.get("error_code")
+        code = error_code if isinstance(error_code, int) else status
+        parameters = data.get("parameters")
+        retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
+        message = f"Telegram {method} failed (HTTP {status}, error {code})"
+        if method == "getUpdates" and code == 409:
+            message += ". Check for another poller or an active webhook."
+        raise TelegramApiError(
+            message,
+            method=method,
+            status_code=status,
+            error_code=code,
+            retry_after_sec=retry_after if isinstance(retry_after, int) else None,
+            retriable=code == 429 or code >= 500 or status == 429 or status >= 500,
+        )
 
     def get_updates(self, offset: int | None, timeout: int = 30) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
@@ -70,19 +135,11 @@ class TelegramClient:
         }
         if offset is not None:
             payload["offset"] = offset
-        try:
-            response = self.session.post(
-                f"{self._base}/getUpdates",
-                json=payload,
-                timeout=self.timeout_sec + timeout,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise TelegramApiError(f"Failed to get updates: {exc}") from exc
-
-        if not data.get("ok"):
-            raise TelegramApiError(f"Telegram returned non-ok getUpdates response: {data}")
+        data = self._request_json(
+            method="getUpdates",
+            payload=payload,
+            timeout=self.timeout_sec + timeout,
+        )
         return data.get("result", [])
 
     def send_message(self, chat_id: int, text: str, reply_markup: dict[str, Any] | None = None) -> None:
@@ -93,18 +150,32 @@ class TelegramClient:
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        try:
-            response = self.session.post(
-                f"{self._base}/sendMessage",
-                json=payload,
-                timeout=self.timeout_sec,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise TelegramApiError(f"Failed to send message: {exc}") from exc
-        if not data.get("ok"):
-            raise TelegramApiError(f"Telegram returned non-ok sendMessage response: {data}")
+        attempt = 0
+        max_attempts = self.send_max_retries + 1
+        while attempt < max_attempts:
+            attempt += 1
+            try:
+                self._request_json(
+                    method="sendMessage",
+                    payload=payload,
+                    timeout=self.timeout_sec,
+                )
+                return
+            except TelegramApiError as exc:
+                should_retry = exc.retriable and attempt < max_attempts
+                if not should_retry:
+                    raise
+                backoff_sec = exc.retry_after_sec if exc.retry_after_sec is not None else self.send_retry_backoff_sec * (
+                    2 ** (attempt - 1)
+                )
+                LOG.warning(
+                    "Retrying sendMessage after error (attempt=%s/%s, backoff=%.2fs): %s",
+                    attempt,
+                    max_attempts,
+                    backoff_sec,
+                    exc,
+                )
+                time.sleep(max(0.0, float(backoff_sec)))
 
 
 class TelegramController:

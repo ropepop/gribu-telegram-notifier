@@ -67,7 +67,7 @@ token=<REDACTED> chat_id=<REDACTED> cookie_header=<REDACTED>
 Optional spot-check:
 
 ```bash
-git ls-files -z | xargs -0 rg -n "TELEGRAM_BOT_TOKEN=|GRIBU_LOGIN_PASSWORD=|GRIBU_COOKIE_HEADER="
+git ls-files -z | xargs -0 rg -n '(TELEGRAM_BOT_TOKEN|GRIBU_LOGIN_PASSWORD|GRIBU_COOKIE_HEADER)='
 ```
 
 The only expected matches should be placeholder entries in `.env.example` (and test fixtures if present).

@@ -19,6 +19,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "last_error_message": None,
     "last_parse_source": None,
     "last_parse_confidence": None,
+    "low_confidence_streak": 0,
     "consecutive_errors": 0,
     "paused_reason": "manual_off",
     "last_error_alert_ts": None,
@@ -34,8 +35,14 @@ DEFAULT_STATE: dict[str, Any] = {
     "last_restart_ts": None,
     "current_check_interval_sec": None,
     "next_check_due_ts": None,
+    "resolved_check_url": None,
+    "route_discovery_last_ts": None,
+    "route_discovery_last_result": None,
+    "route_discovery_last_candidates": None,
     "last_notification_sent_ts": None,
     "last_command_latency_ms": None,
+    "fetch_duration_ms": None,
+    "parse_duration_ms": None,
     "check_duration_ms": None,
 }
 

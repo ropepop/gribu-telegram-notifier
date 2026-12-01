@@ -10,7 +10,9 @@ Replace `<OWNER>` in the badge links above after you create your GitHub reposito
 ## What It Does
 
 - Watches your gribu.lv messages page on an adaptive schedule.
-- Sends Telegram alerts only when unread count increases.
+- Reads the chat badge in the desktop and mobile menus. A visible chat tab without a badge counts as zero.
+- Sends Telegram alerts only when a reliable unread count increases. The notifier keeps the previous count when a page is ambiguous.
+- Retries temporarily rejected Telegram deliveries and respects the wait time Telegram supplies.
 - Supports Telegram commands: `/on`, `/off`, `/status`, `/debug`, `/checknow`, `/reauth`, `/help`.
 - Maintains session cookies and retries automatically on session expiry.
 - Includes daemon watchdog/supervisor reliability behavior and health checks.
@@ -54,7 +56,10 @@ Required:
 Common optional values:
 
 - `GRIBU_BASE_URL` (default: `https://www.gribu.lv`)
-- `GRIBU_CHECK_URL` (default: `/lv/messages`)
+- `GRIBU_CHECK_URL` selects the preferred page. The example uses `/cats`. Without a setting, the default is `/lv/messages`.
+- `GRIBU_CHECK_URL_CANDIDATES` lists alternate pages in order. `GRIBU_CHECK_URL` in that list refers to the configured primary page.
+- `ROUTE_DISCOVERY_TTL_SEC` sets how long to reuse a selected page (default 21600 seconds).
+- `PARSE_MIN_CONFIDENCE_BASELINE`, `PARSE_MIN_CONFIDENCE_UPDATE`, and `PARSE_MIN_CONFIDENCE_ROUTE_SELECTION` set the required confidence for the first count, later counts, and page selection. Their defaults are 0.8, 0.7, and 0.7.
 - `GRIBU_LOGIN_PATH` (default: `/pieslegties`)
 - `CHECK_INTERVAL_SEC` (default: `60`)
 - `CHECK_INTERVAL_FAST_SEC` (default: `20`)

@@ -1,9 +1,11 @@
 from pathlib import Path
 import threading
 
+import pytest
+
 from state_store import StateStore
 import telegram_control
-from telegram_control import TelegramApiError, TelegramCommandCallbacks, TelegramController
+from telegram_control import TelegramApiError, TelegramClient, TelegramCommandCallbacks, TelegramController
 
 
 class FakeTelegramClient:
@@ -218,3 +220,50 @@ def test_run_forever_reports_telegram_api_errors(tmp_path: Path, monkeypatch):
 
     assert iteration_calls == ["tick", "tick"]
     assert poll_errors == ["network down"]
+
+
+def test_telegram_client_reports_webhook_conflict(monkeypatch: pytest.MonkeyPatch):
+    response = telegram_control.requests.Response()
+    response.status_code = 409
+    response.json = lambda: {"ok": False, "error_code": 409, "description": "private provider detail"}
+    client = TelegramClient(token="TOKEN")
+    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: response)
+
+    with pytest.raises(TelegramApiError) as exc:
+        client.get_updates(offset=None, timeout=0)
+
+    assert exc.value.error_code == 409
+    assert "webhook" in str(exc.value).lower()
+    assert "private provider detail" not in str(exc.value)
+
+
+def test_telegram_client_retries_send_message_on_429(monkeypatch: pytest.MonkeyPatch):
+    throttled = telegram_control.requests.Response()
+    throttled.status_code = 429
+    throttled.json = lambda: {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}}
+    sent = telegram_control.requests.Response()
+    sent.status_code = 200
+    sent.json = lambda: {"ok": True, "result": {"message_id": 1}}
+    responses = iter([throttled, sent])
+    waits = []
+
+    client = TelegramClient(token="TOKEN")
+    monkeypatch.setattr(client.session, "post", lambda *args, **kwargs: next(responses))
+    monkeypatch.setattr(telegram_control.time, "sleep", waits.append)
+
+    client.send_message(chat_id=1, text="ok")
+    assert waits == [3]
+
+
+def test_transport_errors_omit_the_bot_token(monkeypatch: pytest.MonkeyPatch):
+    client = TelegramClient(token="example-bot-token")
+
+    def fail(url, **kwargs):
+        raise telegram_control.requests.ReadTimeout(f"Timed out while reading {url}")
+
+    monkeypatch.setattr(client.session, "post", fail)
+    with pytest.raises(TelegramApiError) as exc:
+        client.get_updates(offset=None, timeout=0)
+
+    assert "getUpdates" in str(exc.value)
+    assert "example-bot-token" not in str(exc.value)

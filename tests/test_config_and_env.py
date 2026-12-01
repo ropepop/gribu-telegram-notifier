@@ -18,6 +18,7 @@ def _clear_relevant_env(monkeypatch) -> None:
         "TELEGRAM_CHAT_ID",
         "GRIBU_BASE_URL",
         "GRIBU_CHECK_URL",
+        "GRIBU_CHECK_URL_CANDIDATES",
         "GRIBU_LOGIN_ID",
         "GRIBU_LOGIN_PASSWORD",
         "GRIBU_LOGIN_PATH",
@@ -37,6 +38,10 @@ def _clear_relevant_env(monkeypatch) -> None:
         "SUPERVISOR_RESTART_BASE_SEC",
         "SUPERVISOR_RESTART_MAX_SEC",
         "PARSE_LOW_CONFIDENCE_DELTA_LIMIT",
+        "ROUTE_DISCOVERY_TTL_SEC",
+        "PARSE_MIN_CONFIDENCE_BASELINE",
+        "PARSE_MIN_CONFIDENCE_UPDATE",
+        "PARSE_MIN_CONFIDENCE_ROUTE_SELECTION",
     ]
     for key in keys:
         monkeypatch.delenv(key, raising=False)
@@ -85,6 +90,18 @@ def test_cookie_header_is_optional(tmp_path: Path, monkeypatch):
     assert config.check_interval_fast_sec == 20
     assert config.check_interval_idle_sec == 60
     assert config.check_interval_error_backoff_max_sec == 180
+    assert config.gribu_check_url == "/lv/messages"
+    assert config.gribu_check_url_candidates == (
+        "/lv/messages",
+        "/cats",
+        "/zinas",
+        "/user-activities",
+        "/messages",
+    )
+    assert config.route_discovery_ttl_sec == 21600
+    assert config.parse_min_confidence_baseline == 0.8
+    assert config.parse_min_confidence_update == 0.7
+    assert config.parse_min_confidence_route_selection == 0.7
     assert config.telegram_nav_buttons_enabled is True
 
 
@@ -186,6 +203,68 @@ def test_nav_buttons_boolean_is_parsed(tmp_path: Path, monkeypatch):
 
     config = load_config(str(env_path))
     assert config.telegram_nav_buttons_enabled is False
+
+
+def test_custom_check_url_candidates_are_parsed(tmp_path: Path, monkeypatch):
+    _clear_relevant_env(monkeypatch)
+    env_path = tmp_path / ".env"
+    _write_env(
+        env_path,
+        [
+            "TELEGRAM_BOT_TOKEN=token",
+            "TELEGRAM_CHAT_ID=42",
+            "GRIBU_LOGIN_ID=demo@example.com",
+            "GRIBU_LOGIN_PASSWORD=secret",
+            "GRIBU_CHECK_URL=/zinas",
+            "GRIBU_CHECK_URL_CANDIDATES=GRIBU_CHECK_URL,/user-activities,messages,/zinas,/user-activities",
+        ],
+    )
+
+    config = load_config(str(env_path))
+    assert config.gribu_check_url == "/zinas"
+    assert config.gribu_check_url_candidates == (
+        "/zinas",
+        "/user-activities",
+        "/messages",
+    )
+
+
+def test_route_discovery_ttl_must_be_integer(tmp_path: Path, monkeypatch):
+    _clear_relevant_env(monkeypatch)
+    env_path = tmp_path / ".env"
+    _write_env(
+        env_path,
+        [
+            "TELEGRAM_BOT_TOKEN=token",
+            "TELEGRAM_CHAT_ID=42",
+            "GRIBU_LOGIN_ID=demo@example.com",
+            "GRIBU_LOGIN_PASSWORD=secret",
+            "ROUTE_DISCOVERY_TTL_SEC=abc",
+        ],
+    )
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(str(env_path))
+    assert "ROUTE_DISCOVERY_TTL_SEC" in str(exc.value)
+
+
+def test_confidence_thresholds_must_be_between_zero_and_one(tmp_path: Path, monkeypatch):
+    _clear_relevant_env(monkeypatch)
+    env_path = tmp_path / ".env"
+    _write_env(
+        env_path,
+        [
+            "TELEGRAM_BOT_TOKEN=token",
+            "TELEGRAM_CHAT_ID=42",
+            "GRIBU_LOGIN_ID=demo@example.com",
+            "GRIBU_LOGIN_PASSWORD=secret",
+            "PARSE_MIN_CONFIDENCE_UPDATE=1.2",
+        ],
+    )
+
+    with pytest.raises(ConfigError) as exc:
+        load_config(str(env_path))
+    assert "PARSE_MIN_CONFIDENCE_UPDATE" in str(exc.value)
 
 
 def test_upsert_env_value_rewrites_cookie_line_only(tmp_path: Path):

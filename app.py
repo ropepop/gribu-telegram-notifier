@@ -253,13 +253,19 @@ class NotifierService:
     def _format_status(self, state: dict) -> str:
         now_dt = datetime.now(timezone.utc)
         current_interval = state.get("current_check_interval_sec") or self.config.check_interval_idle_sec
+        resolved_route = state.get("resolved_check_url") or "unresolved"
+        fetch_ms = state.get("fetch_duration_ms")
+        parse_ms = state.get("parse_duration_ms")
+        timing_summary = f"fetch={fetch_ms}ms parse={parse_ms}ms"
         return (
             "gribu notifier status:\n"
             f"- mode: {self._status_mode(state)}\n"
             f"- health: {self._status_health(state)}\n"
+            f"- route: {resolved_route}\n"
             f"- unread baseline: {state.get('last_unread')}\n"
             f"- last success: {_format_age(now_dt, state.get('last_success_ts'))}\n"
             f"- cadence: every {current_interval}s, next check {_format_eta(now_dt, state.get('next_check_due_ts'))}\n"
+            f"- timings: {timing_summary}\n"
             f"- last result: {state.get('last_check_result')}\n"
             f"- {self._status_action(state)}"
         )
@@ -276,6 +282,7 @@ class NotifierService:
             f"- last_error_message: {state.get('last_error_message')}\n"
             f"- last_parse_source: {state.get('last_parse_source')}\n"
             f"- last_parse_confidence: {state.get('last_parse_confidence')}\n"
+            f"- low_confidence_streak: {state.get('low_confidence_streak')}\n"
             f"- consecutive_errors: {state.get('consecutive_errors')}\n"
             f"- daemon_started_ts: {state.get('daemon_started_ts')}\n"
             f"- daemon_last_heartbeat_ts: {state.get('daemon_last_heartbeat_ts')}\n"
@@ -284,6 +291,12 @@ class NotifierService:
             f"- command_worker_last_heartbeat_ts: {state.get('command_worker_last_heartbeat_ts')}\n"
             f"- current_check_interval_sec: {state.get('current_check_interval_sec')}\n"
             f"- next_check_due_ts: {state.get('next_check_due_ts')}\n"
+            f"- resolved_check_url: {state.get('resolved_check_url')}\n"
+            f"- route_discovery_last_ts: {state.get('route_discovery_last_ts')}\n"
+            f"- route_discovery_last_result: {state.get('route_discovery_last_result')}\n"
+            f"- route_discovery_last_candidates: {state.get('route_discovery_last_candidates')}\n"
+            f"- fetch_duration_ms: {state.get('fetch_duration_ms')}\n"
+            f"- parse_duration_ms: {state.get('parse_duration_ms')}\n"
             f"- check_duration_ms: {state.get('check_duration_ms')}\n"
             f"- last_notification_sent_ts: {state.get('last_notification_sent_ts')}\n"
             f"- last_command_latency_ms: {state.get('last_command_latency_ms')}\n"
@@ -415,6 +428,8 @@ class NotifierService:
         *,
         parse_source: str | None = None,
         parse_confidence: float | None = None,
+        fetch_duration_ms: int | None = None,
+        parse_duration_ms: int | None = None,
     ) -> str:
         now_dt = parse_iso(now_iso) or datetime.now(timezone.utc)
         next_errors = int(state.get("consecutive_errors", 0)) + 1
@@ -426,6 +441,9 @@ class NotifierService:
             "last_error_message": error_message,
             "last_parse_source": parse_source,
             "last_parse_confidence": parse_confidence,
+            "low_confidence_streak": 0,
+            "fetch_duration_ms": fetch_duration_ms,
+            "parse_duration_ms": parse_duration_ms,
         }
         temp_state = dict(state)
         temp_state.update(patch)
@@ -439,7 +457,15 @@ class NotifierService:
         self.state_store.patch(patch)
         return result
 
-    def _handle_session_expired(self, state: dict, now_iso: str, reauth_error: str | None = None) -> str:
+    def _handle_session_expired(
+        self,
+        state: dict,
+        now_iso: str,
+        reauth_error: str | None = None,
+        *,
+        fetch_duration_ms: int | None = None,
+        parse_duration_ms: int | None = None,
+    ) -> str:
         already_paused = (
             state.get("enabled") is False and state.get("paused_reason") == "session_expired"
         )
@@ -453,6 +479,9 @@ class NotifierService:
             "last_error_message": error_text,
             "last_parse_source": None,
             "last_parse_confidence": None,
+            "low_confidence_streak": 0,
+            "fetch_duration_ms": fetch_duration_ms,
+            "parse_duration_ms": parse_duration_ms,
         }
         self.state_store.patch(patch)
         if not already_paused:
@@ -464,6 +493,122 @@ class NotifierService:
                 message += f"\nlast error: {reauth_error}"
             self._send_telegram(message)
         return "session_expired"
+
+    def _check_url_candidates(self) -> tuple[str, ...]:
+        if self.config.gribu_check_url_candidates:
+            return self.config.gribu_check_url_candidates
+        return (self.config.gribu_check_url,)
+
+    def _should_resolve_check_route(self, state: dict, now_dt: datetime) -> bool:
+        if not state.get("resolved_check_url"):
+            return True
+
+        last_discovery_dt = parse_iso(state.get("route_discovery_last_ts"))
+        if last_discovery_dt is None:
+            return True
+
+        age_sec = (now_dt - last_discovery_dt).total_seconds()
+        if age_sec >= self.config.route_discovery_ttl_sec:
+            return True
+
+        return int(state.get("low_confidence_streak", 0)) >= 2
+
+    def _probe_check_url(self, check_url: str) -> dict[str, Any]:
+        fetch_started = time.monotonic()
+        try:
+            response = self.gribu_client.fetch_check_page(check_url)
+        except GribuClientError as exc:
+            fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
+            return {
+                "check_url": check_url,
+                "status": "request_error",
+                "error": str(exc),
+                "fetch_duration_ms": max(0, fetch_duration_ms),
+                "parse_duration_ms": None,
+            }
+
+        fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
+        probe: dict[str, Any] = {
+            "check_url": check_url,
+            "status": "unknown",
+            "status_code": response.status_code,
+            "fetch_duration_ms": max(0, fetch_duration_ms),
+            "parse_duration_ms": None,
+        }
+
+        if response.status_code >= 400:
+            probe["status"] = f"http_{response.status_code}"
+            return probe
+        if looks_like_session_expired(response):
+            probe["status"] = "session_expired"
+            return probe
+
+        parse_started = time.monotonic()
+        try:
+            parsed = parse_unread_count(response.text)
+        except UnreadParseError as exc:
+            parse_duration_ms = int((time.monotonic() - parse_started) * 1000)
+            probe.update(
+                {
+                    "status": "parse_error",
+                    "error": str(exc),
+                    "parse_duration_ms": max(0, parse_duration_ms),
+                }
+            )
+            return probe
+
+        parse_duration_ms = int((time.monotonic() - parse_started) * 1000)
+        probe.update(
+            {
+                "status": "ok",
+                "parse_source": parsed.source,
+                "parse_confidence": parsed.confidence,
+                "unread_count": parsed.unread_count,
+                "parse_duration_ms": max(0, parse_duration_ms),
+            }
+        )
+        return probe
+
+    def _resolve_check_route(self, now_iso: str) -> tuple[str | None, dict[str, Any]]:
+        candidate_results: list[dict[str, Any]] = []
+        best_probe: dict[str, Any] | None = None
+        best_score: tuple[float, int, float] | None = None
+
+        for candidate in self._check_url_candidates():
+            probe = self._probe_check_url(candidate)
+            candidate_results.append(probe)
+            if probe.get("status") != "ok":
+                continue
+
+            confidence = float(probe.get("parse_confidence", 0.0))
+            if confidence < self.config.parse_min_confidence_route_selection:
+                continue
+
+            total_duration_ms = float(
+                (probe.get("fetch_duration_ms") or 0) + (probe.get("parse_duration_ms") or 0)
+            )
+            primary_preference = 1 if candidate == self.config.gribu_check_url else 0
+            score = (confidence, primary_preference, -total_duration_ms)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_probe = probe
+
+        patch: dict[str, Any] = {
+            "route_discovery_last_ts": now_iso,
+            "route_discovery_last_candidates": candidate_results,
+        }
+        if best_probe is None:
+            patch["route_discovery_last_result"] = "no_candidate_above_threshold"
+            return None, patch
+
+        selected_url = str(best_probe["check_url"])
+        patch["resolved_check_url"] = selected_url
+        patch["route_discovery_last_result"] = (
+            f"selected:{selected_url}:"
+            f"{best_probe.get('parse_source')}:{float(best_probe.get('parse_confidence', 0.0)):.2f}"
+        )
+        patch["low_confidence_streak"] = 0
+        return selected_url, patch
 
     def run_check(self, force: bool = False) -> str:
         started = time.monotonic()
@@ -482,36 +627,127 @@ class NotifierService:
                     return "skipped_disabled"
 
                 now_iso = utc_now_iso()
+                now_dt = parse_iso(now_iso) or datetime.now(timezone.utc)
 
+                if self._should_resolve_check_route(state, now_dt):
+                    selected_url, route_patch = self._resolve_check_route(now_iso)
+                    state = self.state_store.patch(route_patch)
+                    if selected_url is None and not state.get("resolved_check_url"):
+                        return self._handle_transient_error(
+                            state,
+                            now_iso,
+                            "route_resolution_failed",
+                        )
+
+                check_url = str(state.get("resolved_check_url") or self.config.gribu_check_url)
+                response = None
+                fetch_duration_ms: int | None = None
+                parse_duration_ms: int | None = None
+
+                fetch_started = time.monotonic()
                 try:
-                    response = self.gribu_client.fetch_check_page(self.config.gribu_check_url)
+                    response = self.gribu_client.fetch_check_page(check_url)
+                    fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
                 except GribuClientError as exc:
-                    return self._handle_transient_error(state, now_iso, str(exc))
+                    fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
+                    return self._handle_transient_error(
+                        state,
+                        now_iso,
+                        str(exc),
+                        fetch_duration_ms=max(0, fetch_duration_ms),
+                    )
 
                 if looks_like_session_expired(response):
                     reauth_ok, reauth_error = self._try_reauthenticate()
                     if not reauth_ok:
-                        return self._handle_session_expired(state, now_iso, reauth_error)
+                        return self._handle_session_expired(
+                            state,
+                            now_iso,
+                            reauth_error,
+                            fetch_duration_ms=max(0, fetch_duration_ms),
+                        )
+                    fetch_started = time.monotonic()
                     try:
-                        response = self.gribu_client.fetch_check_page(self.config.gribu_check_url)
+                        response = self.gribu_client.fetch_check_page(check_url)
+                        fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
                     except GribuClientError as exc:
-                        return self._handle_transient_error(state, now_iso, str(exc))
+                        fetch_duration_ms = int((time.monotonic() - fetch_started) * 1000)
+                        return self._handle_transient_error(
+                            state,
+                            now_iso,
+                            str(exc),
+                            fetch_duration_ms=max(0, fetch_duration_ms),
+                        )
                     if looks_like_session_expired(response):
                         return self._handle_session_expired(
                             state,
                             now_iso,
                             "Session still appears expired after reauth",
+                            fetch_duration_ms=max(0, fetch_duration_ms),
                         )
 
+                parse_started = time.monotonic()
                 try:
                     parsed = parse_unread_count(response.text)
+                    parse_duration_ms = int((time.monotonic() - parse_started) * 1000)
                 except UnreadParseError as exc:
+                    parse_duration_ms = int((time.monotonic() - parse_started) * 1000)
                     if looks_like_session_expired(response):
-                        return self._handle_session_expired(state, now_iso, str(exc))
-                    return self._handle_transient_error(state, now_iso, str(exc))
+                        return self._handle_session_expired(
+                            state,
+                            now_iso,
+                            str(exc),
+                            fetch_duration_ms=max(0, fetch_duration_ms or 0),
+                            parse_duration_ms=max(0, parse_duration_ms),
+                        )
+                    return self._handle_transient_error(
+                        state,
+                        now_iso,
+                        str(exc),
+                        fetch_duration_ms=max(0, fetch_duration_ms or 0),
+                        parse_duration_ms=max(0, parse_duration_ms),
+                    )
 
                 previous_unread = state.get("last_unread")
                 current_unread = parsed.unread_count
+                low_confidence_streak = int(state.get("low_confidence_streak", 0))
+                parse_patch = {
+                    "last_check_ts": now_iso,
+                    "last_parse_source": parsed.source,
+                    "last_parse_confidence": parsed.confidence,
+                    "fetch_duration_ms": max(0, fetch_duration_ms or 0),
+                    "parse_duration_ms": max(0, parse_duration_ms or 0),
+                }
+
+                if previous_unread is None and parsed.confidence < self.config.parse_min_confidence_baseline:
+                    result = "low_confidence_baseline_rejected"
+                    self.state_store.patch(
+                        {
+                            **parse_patch,
+                            "last_check_result": result,
+                            "last_error_message": (
+                                "Baseline update rejected due to low-confidence parse "
+                                f"(source={parsed.source}, confidence={parsed.confidence:.2f})"
+                            ),
+                            "low_confidence_streak": low_confidence_streak + 1,
+                        }
+                    )
+                    return result
+
+                if previous_unread is not None and parsed.confidence < self.config.parse_min_confidence_update:
+                    result = "low_confidence_update_rejected"
+                    self.state_store.patch(
+                        {
+                            **parse_patch,
+                            "last_check_result": result,
+                            "last_error_message": (
+                                "Unread update rejected due to low-confidence parse "
+                                f"(source={parsed.source}, confidence={parsed.confidence:.2f})"
+                            ),
+                            "low_confidence_streak": low_confidence_streak + 1,
+                        }
+                    )
+                    return result
 
                 if previous_unread is not None and parsed.confidence < 0.5:
                     delta = abs(current_unread - int(previous_unread))
@@ -526,6 +762,8 @@ class NotifierService:
                             ),
                             parse_source=parsed.source,
                             parse_confidence=parsed.confidence,
+                            fetch_duration_ms=max(0, fetch_duration_ms or 0),
+                            parse_duration_ms=max(0, parse_duration_ms or 0),
                         )
 
                 if previous_unread is None:
@@ -537,14 +775,13 @@ class NotifierService:
 
                 self.state_store.patch(
                     {
-                        "last_check_ts": now_iso,
+                        **parse_patch,
                         "last_success_ts": now_iso,
                         "consecutive_errors": 0,
                         "last_unread": current_unread,
                         "last_check_result": result,
                         "last_error_message": None,
-                        "last_parse_source": parsed.source,
-                        "last_parse_confidence": parsed.confidence,
+                        "low_confidence_streak": 0,
                     }
                 )
 

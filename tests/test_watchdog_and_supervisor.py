@@ -22,6 +22,7 @@ def _make_config(tmp_path: Path) -> Config:
         telegram_chat_id=111,
         gribu_base_url="https://www.gribu.lv",
         gribu_check_url="/lv/messages",
+        gribu_check_url_candidates=("/lv/messages",),
         gribu_login_id="demo@example.com",
         gribu_login_password="secret",
         gribu_login_path="/pieslegties",
@@ -42,6 +43,10 @@ def _make_config(tmp_path: Path) -> Config:
         supervisor_restart_base_sec=2,
         supervisor_restart_max_sec=5,
         parse_low_confidence_delta_limit=20,
+        route_discovery_ttl_sec=21600,
+        parse_min_confidence_baseline=0.8,
+        parse_min_confidence_update=0.7,
+        parse_min_confidence_route_selection=0.7,
     )
 
 
